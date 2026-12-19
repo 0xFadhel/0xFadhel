@@ -1,6 +1,7 @@
 extends Node3D
-## Wyrmcall — main game controller: builds the arena, runs the duel rules,
-## handles input and drives the rival AI.
+## Wyrmcall — main game controller: duel rules, turn flow, player input,
+## battle cinematics and the rival AI. The world lives in Arena, the
+## interface in Hud.
 ##
 ## Rules (prototype):
 ## - Each player starts with 30 Vitality and draws 4 cards (the rival draws 5).
@@ -12,17 +13,18 @@ extends Node3D
 ## - You can only attack the rival directly when they have no dragons.
 ## - Reduce the rival to 0 Vitality to win.
 ##
-## Run with the user arg `--autoplay` (godot --path . -- --autoplay) to let the
-## AI play both sides.
+## Dev flags (after `--` on the command line):
+##   --autoplay        the AI plays both sides
+##   --fast            skip cinematics
+##   --shots=/prefix   save a screenshot every few seconds, then quit
 
-const SLOT_X := [-5.1, -1.7, 1.7, 5.1]
-const SIDE_Z := [2.7, -2.7]
 const START_VITALITY := 30
 const MAX_EMBERS := 10
 const HAND_LIMIT := 8
 const START_HAND := 4
-const ENEMY_CRYSTAL_POS := Vector3(0, 0, -5.6)
-const PLAYER_ORIGIN := Vector3(0, 5.5, 8.0)
+const PLAYER_ORIGIN := Vector3(0, 5.5, 9.0)
+const CAM_HOME_POS := Vector3(0, 9.6, 10.8)
+const CAM_HOME_LOOK := Vector3(0, 0, 0.4)
 
 class Unit:
 	var card: Dictionary
@@ -37,437 +39,185 @@ var current := 0
 var busy := false
 var game_over := false
 var autoplay := false
-var turn_number := 0
+var fast := false
 
 var mode := "idle"           # idle | attack_select | spell_target
 var selected_slot := -1
 var pending_spell := -1
+var hovered_slot := Vector2i(-1, -1)
 
+var arena: Arena
+var hud: Hud
 var camera: Camera3D
-var cam_base := Vector3.ZERO
+var cam_home: Transform3D
+var cam_xf: Transform3D
 var shake_amount := 0.0
-var board: Node3D
-var slot_mats := [[], []]
-var enemy_crystal: Node3D
-var crystal_label: Label3D
-
-var hand_box: HBoxContainer
-var player_label: Label
-var enemy_label: Label
-var message_label: Label
-var end_turn_btn: Button
-var log_label: RichTextLabel
-var overlay: Control
-var overlay_label: Label
 
 
 func _ready() -> void:
 	randomize()
-	autoplay = OS.get_cmdline_user_args().has("--autoplay")
+	var args := OS.get_cmdline_user_args()
+	autoplay = args.has("--autoplay")
+	fast = args.has("--fast")
 	get_viewport().physics_object_picking = true
-	_build_world()
-	_build_ui()
+
+	arena = Arena.new()
+	add_child(arena)
+	arena.slot_clicked.connect(_on_slot_clicked)
+	arena.slot_hovered.connect(_on_slot_hovered)
+	arena.crystal_clicked.connect(_on_crystal_clicked)
+
+	camera = Camera3D.new()
+	camera.fov = 48
+	add_child(camera)
+	cam_home = Transform3D(Basis(), CAM_HOME_POS).looking_at(CAM_HOME_LOOK, Vector3.UP)
+	cam_xf = cam_home
+	camera.global_transform = cam_home
+	camera.current = true
+
+	hud = Hud.new()
+	add_child(hud)
+	hud.card_clicked.connect(_on_hand_card_pressed)
+	hud.end_turn_pressed.connect(_on_end_turn_pressed)
+	hud.restart_pressed.connect(new_game)
+
+	hud.show_message("Summoning the dragons...")
+	await _render_portraits()
 	new_game()
-	_maybe_capture_screenshots()
+	_maybe_capture_screenshots(args)
 
 
-## Dev helper: `-- --autoplay --shots=/path/prefix` saves screenshots during play.
-func _maybe_capture_screenshots() -> void:
+func _maybe_capture_screenshots(args: PackedStringArray) -> void:
 	var prefix := ""
-	for a in OS.get_cmdline_user_args():
+	var every := 3.0
+	var count := 14
+	for a in args:
 		if a.begins_with("--shots="):
 			prefix = a.substr(8)
+		elif a.begins_with("--shot-every="):
+			every = float(a.substr(13))
+		elif a.begins_with("--shot-count="):
+			count = int(a.substr(13))
 	if prefix == "":
 		return
-	for i in 8:
-		await wait(5.0)
-		get_viewport().get_texture().get_image().save_png("%s_%d.png" % [prefix, i])
+	for i in count:
+		await get_tree().create_timer(every, true, false, true).timeout
+		get_viewport().get_texture().get_image().save_png("%s_%02d.png" % [prefix, i])
 	get_tree().quit()
 
 
-# ================================================================== WORLD
-
-func _build_world() -> void:
+## Render a portrait of every dragon for the card art.
+func _render_portraits() -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	var vp := SubViewport.new()
+	vp.size = Vector2i(304, 256)
+	vp.own_world_3d = true
+	vp.transparent_bg = true
+	vp.msaa_3d = Viewport.MSAA_4X
+	vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	add_child(vp)
 	var env_node := WorldEnvironment.new()
 	var env := Environment.new()
-	var sky := Sky.new()
-	var sky_mat := ProceduralSkyMaterial.new()
-	sky_mat.sky_top_color = Color(0.05, 0.03, 0.1)
-	sky_mat.sky_horizon_color = Color(0.4, 0.13, 0.08)
-	sky_mat.ground_horizon_color = Color(0.25, 0.08, 0.05)
-	sky_mat.ground_bottom_color = Color(0.02, 0.01, 0.02)
-	sky.sky_material = sky_mat
-	env.background_mode = Environment.BG_SKY
-	env.sky = sky
-	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
+	env.background_mode = Environment.BG_CLEAR_COLOR
+	env.ambient_light_color = Color(0.6, 0.5, 0.55)
 	env.ambient_light_energy = 0.7
-	env.tonemap_mode = Environment.TONE_MAPPER_FILMIC
+	env.tonemap_mode = Environment.TONE_MAPPER_ACES
 	env.glow_enabled = true
-	env.glow_intensity = 0.9
-	env.glow_bloom = 0.08
 	env_node.environment = env
-	add_child(env_node)
-
-	var sun := DirectionalLight3D.new()
-	sun.rotation_degrees = Vector3(-55, -30, 0)
-	sun.light_energy = 1.2
-	sun.light_color = Color(1.0, 0.85, 0.7)
-	sun.shadow_enabled = true
-	add_child(sun)
-
-	camera = Camera3D.new()
-	camera.fov = 50
-	add_child(camera)
-	camera.position = Vector3(0, 10.5, 10.5)
-	camera.look_at(Vector3(0, 0, 0.9))
-	camera.current = true
-	cam_base = camera.position
-
-	board = Node3D.new()
-	add_child(board)
-
-	# Stone arena floor and border
-	var floor_mesh := BoxMesh.new()
-	floor_mesh.size = Vector3(15, 0.4, 11.5)
-	var floor_mat := StandardMaterial3D.new()
-	floor_mat.albedo_color = Color(0.16, 0.13, 0.14)
-	floor_mat.roughness = 0.9
-	_add_mesh(board, floor_mesh, floor_mat, Vector3(0, -0.2, 0))
-	var rim_mesh := BoxMesh.new()
-	rim_mesh.size = Vector3(16, 0.3, 12.5)
-	var rim_mat := StandardMaterial3D.new()
-	rim_mat.albedo_color = Color(0.3, 0.2, 0.12)
-	rim_mat.metallic = 0.6
-	rim_mat.roughness = 0.4
-	_add_mesh(board, rim_mesh, rim_mat, Vector3(0, -0.35, 0))
-
-	# Glowing center line
-	var line := BoxMesh.new()
-	line.size = Vector3(14, 0.02, 0.08)
-	_add_mesh(board, line, FX.glow_mat(Color(1.0, 0.45, 0.15), 2.0), Vector3(0, 0.01, 0))
-
-	# Torch pillars in the corners
-	for cx in [-7.3, 7.3]:
-		for cz in [-5.5, 5.5]:
-			var pillar := CylinderMesh.new()
-			pillar.top_radius = 0.3
-			pillar.bottom_radius = 0.4
-			pillar.height = 2.2
-			_add_mesh(board, pillar, rim_mat, Vector3(cx, 1.1, cz))
-			_add_mesh(board, FX.particle_mesh(Color(1, 0.55, 0.15), 0.25, 6.0), null, Vector3(cx, 2.4, cz))
-			var torch := OmniLight3D.new()
-			torch.light_color = Color(1, 0.55, 0.2)
-			torch.light_energy = 2.0
-			torch.omni_range = 7.0
-			torch.position = Vector3(cx, 2.8, cz)
-			board.add_child(torch)
-
-	# Summoning circles (clickable)
-	for side in 2:
-		var col := Color(0.3, 0.6, 1.0) if side == 0 else Color(1.0, 0.3, 0.25)
-		for i in 4:
-			var pos := slot_pos(side, i)
-			var disc := CylinderMesh.new()
-			disc.top_radius = 1.25
-			disc.bottom_radius = 1.25
-			disc.height = 0.04
-			var m := FX.glow_mat(col, 0.6)
-			m.albedo_color = col.darkened(0.5)
-			slot_mats[side].append(m)
-			_add_mesh(board, disc, m, pos + Vector3(0, 0.02, 0))
-			var ring := TorusMesh.new()
-			ring.inner_radius = 1.25
-			ring.outer_radius = 1.35
-			_add_mesh(board, ring, FX.glow_mat(col, 1.5), pos + Vector3(0, 0.03, 0))
-
-			var area := Area3D.new()
-			var shape := CollisionShape3D.new()
-			var box := BoxShape3D.new()
-			box.size = Vector3(3.0, 3.5, 3.4)
-			shape.shape = box
-			shape.position = Vector3(0, 1.6, 0)
-			area.add_child(shape)
-			area.position = pos
-			board.add_child(area)
-			area.input_event.connect(_on_slot_input.bind(side, i))
-			area.mouse_entered.connect(_on_slot_hover.bind(side, i, true))
-			area.mouse_exited.connect(_on_slot_hover.bind(side, i, false))
-
-	# Rival's soul crystal (attack it directly when their field is empty)
-	enemy_crystal = Node3D.new()
-	enemy_crystal.position = ENEMY_CRYSTAL_POS
-	board.add_child(enemy_crystal)
-	var gem := SphereMesh.new()
-	gem.radius = 0.6
-	gem.height = 1.8
-	gem.radial_segments = 4
-	gem.rings = 2
-	var gem_mi := _add_mesh(enemy_crystal, gem, FX.glow_mat(Color(1.0, 0.25, 0.35), 2.5), Vector3(0, 1.4, 0))
-	gem_mi.name = "Gem"
-	var gem_light := OmniLight3D.new()
-	gem_light.light_color = Color(1, 0.3, 0.35)
-	gem_light.light_energy = 2.0
-	gem_light.omni_range = 4.0
-	gem_light.position = Vector3(0, 1.4, 0)
-	enemy_crystal.add_child(gem_light)
-	crystal_label = Label3D.new()
-	crystal_label.font_size = 64
-	crystal_label.outline_size = 16
-	crystal_label.pixel_size = 0.006
-	crystal_label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-	crystal_label.no_depth_test = true
-	crystal_label.position = Vector3(0, -0.2, 1.1)
-	enemy_crystal.add_child(crystal_label)
-	var c_area := Area3D.new()
-	var c_shape := CollisionShape3D.new()
-	var c_box := BoxShape3D.new()
-	c_box.size = Vector3(2.5, 3.5, 2.0)
-	c_shape.shape = c_box
-	c_shape.position = Vector3(0, 1.5, 0)
-	c_area.add_child(c_shape)
-	enemy_crystal.add_child(c_area)
-	c_area.input_event.connect(_on_crystal_input)
+	vp.add_child(env_node)
+	var key := DirectionalLight3D.new()
+	key.rotation_degrees = Vector3(-35, -50, 0)
+	key.light_energy = 1.0
+	vp.add_child(key)
+	var rim := DirectionalLight3D.new()
+	rim.rotation_degrees = Vector3(-15, 160, 0)
+	rim.light_energy = 1.0
+	rim.light_color = Color(0.6, 0.7, 1.0)
+	vp.add_child(rim)
+	var cam := Camera3D.new()
+	cam.fov = 40
+	vp.add_child(cam)
+	for id in CardDB.CARDS:
+		var c := CardDB.get_card(id)
+		if c.type != "dragon":
+			continue
+		var d := DragonVisual.new()
+		vp.add_child(d)
+		d.setup(c, true)
+		d.rotation_degrees.y = 210
+		d.wing_spread = 0.65
+		d.neck_pose = 0.25
+		d.jaw_open = 0.5
+		var serpent: bool = c.look.get("arch", "") == "serpent"
+		var focus := d.model_root.to_global(Vector3(0, 1.55 if serpent else 1.75, -1.0))
+		cam.position = d.model_root.to_global(Vector3(-2.9, 2.6, -4.4))
+		cam.look_at(focus, Vector3.UP)
+		await RenderingServer.frame_post_draw
+		await RenderingServer.frame_post_draw
+		var img := vp.get_texture().get_image()
+		hud.portraits[id] = ImageTexture.create_from_image(img)
+		for a in OS.get_cmdline_user_args():
+			if a.begins_with("--portraits="):
+				img.save_png("%s/%s.png" % [a.substr(12), id])
+		d.queue_free()
+	vp.queue_free()
 
 
-func _add_mesh(parent: Node3D, mesh: Mesh, mat: Material, pos: Vector3) -> MeshInstance3D:
-	var mi := MeshInstance3D.new()
-	mi.mesh = mesh
-	if mat:
-		mi.material_override = mat
-	mi.position = pos
-	parent.add_child(mi)
-	return mi
-
-
-func slot_pos(side: int, i: int) -> Vector3:
-	return Vector3(SLOT_X[i], 0, SIDE_Z[side])
-
+# ================================================================== CAMERA
 
 func _process(delta: float) -> void:
+	var xf := cam_xf
 	if shake_amount > 0.0:
 		shake_amount = maxf(0.0, shake_amount - delta)
-		camera.position = cam_base + Vector3(randf_range(-1, 1), randf_range(-1, 1), 0) * shake_amount * 0.7
-	else:
-		camera.position = cam_base
-	if enemy_crystal:
-		var gem := enemy_crystal.get_node("Gem") as Node3D
-		gem.rotate_y(delta * 1.2)
-		gem.position.y = 1.4 + sin(Time.get_ticks_msec() / 500.0) * 0.12
+		xf.origin += Vector3(randf_range(-1, 1), randf_range(-1, 1), randf_range(-1, 1)) * shake_amount * 0.6
+	camera.global_transform = xf
 
 
 func shake(amount: float) -> void:
 	shake_amount = maxf(shake_amount, amount)
 
 
-# ================================================================== UI
-
-func _panel_style(col: Color) -> StyleBoxFlat:
-	var sb := StyleBoxFlat.new()
-	sb.bg_color = Color(0.05, 0.03, 0.05, 0.8)
-	sb.border_color = col
-	sb.set_border_width_all(2)
-	sb.set_corner_radius_all(8)
-	sb.set_content_margin_all(10)
-	return sb
-
-
-func _build_ui() -> void:
-	var layer := CanvasLayer.new()
-	add_child(layer)
-	var root := Control.new()
-	root.set_anchors_preset(Control.PRESET_FULL_RECT)
-	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	layer.add_child(root)
-
-	var title := Label.new()
-	title.text = "WYRMCALL"
-	title.add_theme_font_size_override("font_size", 30)
-	title.add_theme_color_override("font_color", Color(1, 0.6, 0.25))
-	title.add_theme_color_override("font_outline_color", Color.BLACK)
-	title.add_theme_constant_override("outline_size", 8)
-	title.position = Vector2(20, 12)
-	root.add_child(title)
-
-	var enemy_panel := PanelContainer.new()
-	enemy_panel.add_theme_stylebox_override("panel", _panel_style(Color(1, 0.3, 0.25)))
-	enemy_panel.position = Vector2(20, 60)
-	root.add_child(enemy_panel)
-	enemy_label = Label.new()
-	enemy_label.add_theme_font_size_override("font_size", 18)
-	enemy_panel.add_child(enemy_label)
-
-	var player_panel := PanelContainer.new()
-	player_panel.add_theme_stylebox_override("panel", _panel_style(Color(0.3, 0.6, 1.0)))
-	player_panel.position = Vector2(20, 470)
-	root.add_child(player_panel)
-	player_label = Label.new()
-	player_label.add_theme_font_size_override("font_size", 18)
-	player_panel.add_child(player_label)
-
-	message_label = Label.new()
-	message_label.anchor_left = 0.0
-	message_label.anchor_right = 1.0
-	message_label.offset_top = 64
-	message_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	message_label.add_theme_font_size_override("font_size", 24)
-	message_label.add_theme_color_override("font_outline_color", Color.BLACK)
-	message_label.add_theme_constant_override("outline_size", 8)
-	root.add_child(message_label)
-
-	var log_panel := PanelContainer.new()
-	log_panel.add_theme_stylebox_override("panel", _panel_style(Color(0.6, 0.45, 0.3)))
-	log_panel.anchor_left = 1.0
-	log_panel.anchor_right = 1.0
-	log_panel.offset_left = -360
-	log_panel.offset_right = -20
-	log_panel.offset_top = 60
-	log_panel.offset_bottom = 330
-	log_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	root.add_child(log_panel)
-	log_label = RichTextLabel.new()
-	log_label.bbcode_enabled = true
-	log_label.scroll_following = true
-	log_label.add_theme_font_size_override("normal_font_size", 14)
-	log_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	log_panel.add_child(log_label)
-
-	end_turn_btn = Button.new()
-	end_turn_btn.text = "END TURN"
-	end_turn_btn.anchor_left = 1.0
-	end_turn_btn.anchor_right = 1.0
-	end_turn_btn.anchor_top = 0.5
-	end_turn_btn.anchor_bottom = 0.5
-	end_turn_btn.offset_left = -200
-	end_turn_btn.offset_right = -30
-	end_turn_btn.offset_top = -10
-	end_turn_btn.offset_bottom = 55
-	end_turn_btn.add_theme_font_size_override("font_size", 22)
-	var eb := _panel_style(Color(1, 0.6, 0.25))
-	eb.bg_color = Color(0.35, 0.15, 0.05, 0.95)
-	end_turn_btn.add_theme_stylebox_override("normal", eb)
-	var ebh := eb.duplicate() as StyleBoxFlat
-	ebh.bg_color = Color(0.55, 0.25, 0.08, 0.95)
-	end_turn_btn.add_theme_stylebox_override("hover", ebh)
-	end_turn_btn.add_theme_stylebox_override("pressed", ebh)
-	end_turn_btn.pressed.connect(_on_end_turn_pressed)
-	root.add_child(end_turn_btn)
-
-	var help := Label.new()
-	help.text = "Click a card to play it  •  Click your dragon, then an enemy to attack  •  Right-click to cancel"
-	help.anchor_left = 0.0
-	help.anchor_right = 1.0
-	help.anchor_top = 1.0
-	help.anchor_bottom = 1.0
-	help.offset_top = -258
-	help.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	help.add_theme_font_size_override("font_size", 14)
-	help.add_theme_color_override("font_color", Color(1, 1, 1, 0.6))
-	root.add_child(help)
-
-	hand_box = HBoxContainer.new()
-	hand_box.anchor_left = 0.0
-	hand_box.anchor_right = 1.0
-	hand_box.anchor_top = 1.0
-	hand_box.anchor_bottom = 1.0
-	hand_box.offset_top = -232
-	hand_box.offset_bottom = -12
-	hand_box.alignment = BoxContainer.ALIGNMENT_CENTER
-	hand_box.add_theme_constant_override("separation", 10)
-	hand_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	root.add_child(hand_box)
-
-	overlay = ColorRect.new()
-	(overlay as ColorRect).color = Color(0, 0, 0, 0.7)
-	overlay.set_anchors_preset(Control.PRESET_FULL_RECT)
-	overlay.visible = false
-	root.add_child(overlay)
-	var vb := VBoxContainer.new()
-	vb.set_anchors_preset(Control.PRESET_CENTER)
-	vb.grow_horizontal = Control.GROW_DIRECTION_BOTH
-	vb.grow_vertical = Control.GROW_DIRECTION_BOTH
-	vb.alignment = BoxContainer.ALIGNMENT_CENTER
-	overlay.add_child(vb)
-	overlay_label = Label.new()
-	overlay_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	overlay_label.add_theme_font_size_override("font_size", 72)
-	vb.add_child(overlay_label)
-	var again := Button.new()
-	again.text = "Duel again"
-	again.add_theme_font_size_override("font_size", 28)
-	again.pressed.connect(new_game)
-	vb.add_child(again)
-
-
-func _make_card_button(c: Dictionary, idx: int, playable: bool) -> Button:
-	var b := Button.new()
-	b.custom_minimum_size = Vector2(160, 215)
-	b.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	b.text = CardDB.describe(c)
-	b.add_theme_font_size_override("font_size", 15)
-	var col: Color = CardDB.ELEMENT_COLORS[c["element"]]
-	var sb := StyleBoxFlat.new()
-	sb.bg_color = col.darkened(0.72)
-	sb.border_color = col if playable else col.darkened(0.5)
-	sb.set_border_width_all(3)
-	sb.set_corner_radius_all(10)
-	sb.set_content_margin_all(8)
-	b.add_theme_stylebox_override("normal", sb)
-	var sbh := sb.duplicate() as StyleBoxFlat
-	sbh.bg_color = col.darkened(0.5)
-	sbh.border_color = Color(1, 0.9, 0.5)
-	b.add_theme_stylebox_override("hover", sbh)
-	b.add_theme_stylebox_override("pressed", sbh)
-	b.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
-	if mode == "spell_target" and idx == pending_spell:
-		b.add_theme_stylebox_override("normal", sbh)
-	if not playable:
-		b.modulate = Color(0.6, 0.6, 0.6)
-	b.pressed.connect(_on_hand_card_pressed.bind(idx))
-	return b
-
-
-func refresh_all() -> void:
-	if players.is_empty():
+func _cam_to(target: Transform3D, dur: float) -> void:
+	if fast:
+		cam_xf = target
 		return
-	var me: Dictionary = players[0]
-	var foe: Dictionary = players[1]
-	player_label.text = "YOU\nVitality: %d / %d\nEmbers: %d / %d\nDeck: %d   Hand: %d" % [
-		me.vitality, START_VITALITY, me.embers, me.max_embers, me.deck.size(), me.hand.size()]
-	enemy_label.text = "RIVAL WYRMLORD\nVitality: %d / %d\nEmbers: %d / %d\nDeck: %d   Hand: %d" % [
-		foe.vitality, START_VITALITY, foe.embers, foe.max_embers, foe.deck.size(), foe.hand.size()]
-	crystal_label.text = "RIVAL  %d" % foe.vitality
-
-	for child in hand_box.get_children():
-		hand_box.remove_child(child)
-		child.queue_free()
-	for i in me.hand.size():
-		var c: Dictionary = me.hand[i]
-		var playable: bool = current == 0 and c.cost <= me.embers and not game_over
-		hand_box.add_child(_make_card_button(c, i, playable))
-
-	for p in 2:
-		for i in 4:
-			var u: Unit = players[p].field[i]
-			if u:
-				u.node.set_stats(u.atk, u.hp, u.max_hp)
-				u.node.set_ready(p == 0 and current == 0 and not u.exhausted and not game_over)
-				u.node.set_selected(p == 0 and mode == "attack_select" and i == selected_slot)
-	end_turn_btn.disabled = current != 0 or game_over or autoplay
+	var from := cam_xf
+	var tw := create_tween().set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_IN_OUT)
+	tw.tween_method(func(w: float): cam_xf = from.interpolate_with(target, w), 0.0, 1.0, dur)
+	await tw.finished
 
 
-func show_message(t: String) -> void:
-	message_label.text = t
+func _battle_cam(a: Vector3, b: Vector3) -> Transform3D:
+	var mid := (a + b) * 0.5
+	var d := b - a
+	d.y = 0
+	var side := d.normalized().cross(Vector3.UP)
+	if absf(side.x) < 0.01:
+		side = Vector3.RIGHT
+	if randf() < 0.5:
+		side = -side
+	var pos := mid + side * 7.6 + Vector3(0, 3.0, 3.6)
+	return Transform3D(Basis(), pos).looking_at(mid + Vector3(0, 1.1, 0), Vector3.UP)
 
 
-func log_msg(t: String) -> void:
-	log_label.append_text(t + "\n")
-	var re := RegEx.create_from_string("\\[/?[^\\]]+\\]")
-	print(re.sub(t, "", true))
+func _focus_cam(p: Vector3) -> Transform3D:
+	var pos := p + Vector3(p.x * 0.15, 4.6, 7.6 if p.z > 0 else 8.0)
+	return Transform3D(Basis(), pos).looking_at(p + Vector3(0, 1.2, 0), Vector3.UP)
 
 
-func _on_slot_hover(side: int, i: int, on: bool) -> void:
-	var m: StandardMaterial3D = slot_mats[side][i]
-	m.emission_energy_multiplier = 1.8 if on else 0.6
+func _slowmo(scale: float, real_seconds: float) -> void:
+	if fast:
+		return
+	Engine.time_scale = scale
+	await get_tree().create_timer(real_seconds, true, false, true).timeout
+	Engine.time_scale = 1.0
+
+
+func wait(t: float) -> void:
+	if fast:
+		t *= 0.3
+	await get_tree().create_timer(t).timeout
 
 
 # ================================================================== GAME FLOW
@@ -488,9 +238,10 @@ func new_game() -> void:
 	mode = "idle"
 	selected_slot = -1
 	pending_spell = -1
-	turn_number = 0
-	overlay.visible = false
-	log_label.clear()
+	Engine.time_scale = 1.0
+	cam_xf = cam_home
+	hud.overlay.visible = false
+	hud.log_label.clear()
 	for i in START_HAND:
 		draw(0, true)
 		draw(1, true)
@@ -521,9 +272,12 @@ func _whose(p: int) -> String:
 	return "Your" if p == 0 else "Rival's"
 
 
+func _s(p: int) -> String:
+	return "" if p == 0 else "s"
+
+
 func start_turn(p: int, skip_draw := false) -> void:
 	current = p
-	turn_number += 1
 	var pl: Dictionary = players[p]
 	pl.max_embers = mini(MAX_EMBERS, pl.max_embers + 1)
 	pl.embers = pl.max_embers
@@ -538,11 +292,12 @@ func start_turn(p: int, skip_draw := false) -> void:
 	refresh_all()
 	if check_game_over():
 		return
+	hud.show_banner("YOUR TURN" if p == 0 else "RIVAL'S TURN", Color(0.5, 0.8, 1.0) if p == 0 else Color(1, 0.4, 0.3))
 	if p == 1 or autoplay:
-		show_message("Rival's turn..." if p == 1 else "Autoplay: your AI is thinking...")
+		hud.show_message("The rival is plotting..." if p == 1 else "Autoplay: your AI is thinking...")
 		await run_ai(p)
 	else:
-		show_message("Your turn — play cards, then attack with your dragons.")
+		hud.show_message("Your turn — play cards, then attack with your dragons.")
 
 
 func end_turn() -> void:
@@ -559,18 +314,52 @@ func check_game_over() -> bool:
 	if players[0].vitality <= 0 or players[1].vitality <= 0:
 		game_over = true
 		var won: bool = players[1].vitality <= 0 and players[0].vitality > 0
-		overlay_label.text = "VICTORY!" if won else "DEFEAT"
-		overlay_label.add_theme_color_override("font_color", Color(1, 0.8, 0.3) if won else Color(1, 0.3, 0.3))
-		overlay.visible = true
+		hud.show_end(won)
 		log_msg("[color=yellow]%s[/color]" % ("You win the duel!" if won else "The rival wins the duel."))
-		show_message("")
+		hud.show_message("")
 		refresh_all()
 		return true
 	return false
 
 
-func wait(t: float) -> void:
-	await get_tree().create_timer(t).timeout
+func log_msg(t: String) -> void:
+	hud.log_msg(t)
+	var re := RegEx.create_from_string("\\[/?[^\\]]+\\]")
+	print(re.sub(t, "", true))
+
+
+func refresh_all() -> void:
+	if players.is_empty():
+		return
+	for side in 2:
+		var pl: Dictionary = players[side]
+		hud.update_panel(side, pl.vitality, START_VITALITY, pl.embers, pl.max_embers, pl.deck.size(), pl.hand.size())
+	arena.crystal_label.text = "RIVAL  %d" % players[1].vitality
+	var me: Dictionary = players[0]
+	var playable: Array = []
+	for c in me.hand:
+		playable.append(current == 0 and c.cost <= me.embers and not game_over and not autoplay)
+	hud.set_hand(me.hand, playable, pending_spell if mode == "spell_target" else -1)
+
+	var target_side := -1
+	if mode == "attack_select":
+		target_side = 1
+	elif mode == "spell_target":
+		target_side = 1 if players[0].hand[pending_spell].target == "enemy" else 0
+	for p in 2:
+		for i in 4:
+			var u: Unit = players[p].field[i]
+			var glow := 0.7
+			if u:
+				u.node.set_stats(u.atk, u.hp, u.max_hp)
+				u.node.set_ready(p == 0 and current == 0 and not u.exhausted and not game_over)
+				u.node.set_selected(p == 0 and mode == "attack_select" and i == selected_slot)
+				if p == target_side:
+					glow = 2.2
+			if hovered_slot == Vector2i(p, i):
+				glow += 0.8
+			arena.set_slot_glow(p, i, glow)
+	hud.end_turn_btn.disabled = current != 0 or game_over or autoplay or busy
 
 
 # ================================================================== ACTIONS
@@ -587,18 +376,27 @@ func summon(p: int, hand_idx: int, slot: int) -> void:
 	u.hp = c.hp
 	u.max_hp = c.hp
 	u.exhausted = not c.get("keywords", []).has("swift")
+	var pos := Arena.slot_pos(p, slot)
 	var d := DragonVisual.new()
-	board.add_child(d)
-	d.position = slot_pos(p, slot)
+	arena.add_child(d)
+	d.position = pos
 	if p == 1:
 		d.rotation_degrees.y = 180
 	d.setup(c)
 	u.node = d
 	pl.field[slot] = u
-	log_msg("%s summon%s [b]%s[/b]!" % [_who(p), "" if p == 0 else "s", c.name])
+	log_msg("%s summon%s [b]%s[/b]!" % [_who(p), _s(p), c.name])
 	refresh_all()
+	var big: bool = c.cost >= 4
+	if big:
+		hud.letterbox(true)
+		await _cam_to(_focus_cam(pos), 0.45)
+	hud.flash(CardDB.ELEMENT_COLORS[c.element], 0.35 if big else 0.15)
 	await d.play_summon()
-	shake(0.12)
+	shake(0.25 if big else 0.12)
+	if big:
+		hud.letterbox(false)
+		await _cam_to(cam_home, 0.5)
 	busy = false
 	refresh_all()
 
@@ -612,28 +410,40 @@ func attack(p: int, a_slot: int, t_slot: int) -> void:
 	mode = "idle"
 	selected_slot = -1
 	refresh_all()
+	var a_pos := a.node.global_position
+	hud.letterbox(true)
 	if t_slot == -1:
-		var target := ENEMY_CRYSTAL_POS if p == 0 else PLAYER_ORIGIN - Vector3(0, 4.5, 0)
+		var target := Arena.CRYSTAL_POS if p == 0 else PLAYER_ORIGIN - Vector3(0, 4.5, 0)
 		log_msg("%s %s strikes %s directly for %d!" % [_whose(p), a.card.name, "the Rival" if p == 0 else "you", a.atk])
+		await _cam_to(_battle_cam(a_pos, target), 0.45)
 		await a.node.play_attack(target)
+		_slowmo(0.3, 0.35)
+		hud.flash(Color(1, 0.4, 0.3), 0.3)
+		FX.shockwave(arena, target + Vector3(0, 0.1, 0), Color(1, 0.4, 0.3), 4.0)
 		damage_player(1 - p, a.atk, target + Vector3(0, 1.5, 0))
-		shake(0.35)
-		await wait(0.6)
+		shake(0.45)
+		await wait(0.8)
 	else:
 		var d: Unit = foe.field[t_slot]
-		log_msg("%s attacks %s (%d vs %d)" % [a.card.name, d.card.name, a.atk, d.atk])
+		log_msg("%s clashes with %s (%d vs %d)" % [a.card.name, d.card.name, a.atk, d.atk])
+		await _cam_to(_battle_cam(a_pos, d.node.global_position), 0.45)
 		await a.node.play_attack(d.node.global_position)
 		d.node.breathe(a.node.global_position + Vector3(0, 1.2, 0))
-		await wait(0.15)
+		await wait(0.12)
+		_slowmo(0.3, 0.35)
+		hud.flash(Color(1, 0.85, 0.6), 0.25)
+		FX.shockwave(arena, d.node.global_position + Vector3(0, 0.1, 0), a.node.accent, 3.0)
 		d.hp -= a.atk
 		a.hp -= d.atk
 		d.node.play_hit(a.atk)
 		if d.atk > 0:
 			a.node.play_hit(d.atk)
-		shake(0.2)
-		await wait(0.7)
+		shake(0.3)
+		await wait(0.8)
 		check_deaths()
-	await wait(0.3)
+		await wait(0.5)
+	hud.letterbox(false)
+	await _cam_to(cam_home, 0.5)
 	busy = false
 	refresh_all()
 	check_game_over()
@@ -641,8 +451,8 @@ func attack(p: int, a_slot: int, t_slot: int) -> void:
 
 func damage_player(p: int, amount: int, fx_pos: Vector3) -> void:
 	players[p].vitality -= amount
-	FX.burst(board, fx_pos, Color(1, 0.3, 0.3), 50, 6.0, 0.12)
-	FX.float_text(board, fx_pos, "-%d" % amount, Color(1, 0.35, 0.3))
+	FX.burst(arena, fx_pos, Color(1, 0.3, 0.3), 60, 7.0, 0.14)
+	FX.float_text(arena, fx_pos, "-%d" % amount, Color(1, 0.35, 0.3))
 	refresh_all()
 
 
@@ -667,41 +477,45 @@ func cast_spell(p: int, hand_idx: int, t_slot := -1) -> void:
 	mode = "idle"
 	pending_spell = -1
 	refresh_all()
-	var origin := PLAYER_ORIGIN if p == 0 else ENEMY_CRYSTAL_POS + Vector3(0, 2.5, 0)
-	var col: Color = CardDB.ELEMENT_COLORS["fire"]
+	var origin := PLAYER_ORIGIN if p == 0 else Arena.CRYSTAL_POS + Vector3(0, 2.5, 0)
 	match c.effect:
 		"damage":
 			var u: Unit = foe.field[t_slot]
-			log_msg("%s cast%s Fireball on %s!" % [_who(p), "" if p == 0 else "s", u.card.name])
-			await projectile(origin, u.node.global_position + Vector3(0, 1, 0), col)
+			log_msg("%s cast%s Fireball on %s!" % [_who(p), _s(p), u.card.name])
+			await projectile(origin, u.node.global_position + Vector3(0, 1, 0), Color(1.0, 0.45, 0.1))
+			hud.flash(Color(1, 0.5, 0.2), 0.3)
 			u.hp -= c.amount
 			u.node.play_hit(c.amount)
-			shake(0.2)
+			shake(0.25)
 		"buff":
 			var u: Unit = me.field[t_slot]
-			log_msg("%s cast%s Dragon's Roar: %s gains +%d ATK!" % [_who(p), "" if p == 0 else "s", u.card.name, c.amount])
+			log_msg("%s cast%s Dragon's Roar: %s gains +%d ATK!" % [_who(p), _s(p), u.card.name, c.amount])
 			u.atk += c.amount
 			u.node.play_buff(c.amount)
 		"heal":
 			me.vitality = mini(START_VITALITY, me.vitality + c.amount)
-			log_msg("%s restore%s %d Vitality." % [_who(p), "" if p == 0 else "s", c.amount])
-			var pos := PLAYER_ORIGIN - Vector3(0, 3.5, 1.5) if p == 0 else ENEMY_CRYSTAL_POS + Vector3(0, 1.5, 0)
-			FX.burst(board, pos, Color(0.4, 1.0, 0.5), 60, 4.0, 0.12)
-			FX.float_text(board, pos, "+%d" % c.amount, Color(0.4, 1.0, 0.5))
+			log_msg("%s restore%s %d Vitality." % [_who(p), _s(p), c.amount])
+			var pos := PLAYER_ORIGIN - Vector3(0, 3.5, 2.5) if p == 0 else Arena.CRYSTAL_POS + Vector3(0, 1.5, 0)
+			FX.burst(arena, pos, Color(0.4, 1.0, 0.5), 70, 4.0, 0.12)
+			FX.float_text(arena, pos, "+%d" % c.amount, Color(0.4, 1.0, 0.5))
+			hud.flash(Color(0.4, 1.0, 0.5), 0.2)
 		"aoe":
-			log_msg("%s call%s down a Meteor Storm!" % [_who(p), "" if p == 0 else "s"])
+			log_msg("%s call%s down a Meteor Storm!" % [_who(p), _s(p)])
+			hud.letterbox(true)
 			var hit: Array = []
 			for i in 4:
 				var u: Unit = foe.field[i]
 				if u:
 					hit.append(u)
 					var to := u.node.global_position + Vector3(0, 1, 0)
-					projectile(to + Vector3(randf_range(-2, 2), 9, randf_range(-1, 1)), to, Color(1, 0.4, 0.1))
-			await wait(0.5)
+					projectile(to + Vector3(randf_range(-3, 3), 12, randf_range(-2, 2)), to, Color(1, 0.4, 0.1), 0.7)
+			await wait(0.7)
+			hud.flash(Color(1, 0.5, 0.2), 0.5)
 			for u in hit:
 				u.hp -= c.amount
 				u.node.play_hit(c.amount)
-			shake(0.35)
+			shake(0.5)
+			hud.letterbox(false)
 	await wait(0.6)
 	check_deaths()
 	busy = false
@@ -709,34 +523,36 @@ func cast_spell(p: int, hand_idx: int, t_slot := -1) -> void:
 	check_game_over()
 
 
-func projectile(from: Vector3, to: Vector3, col: Color) -> void:
+func projectile(from: Vector3, to: Vector3, col: Color, dur := 0.5) -> void:
 	var m := MeshInstance3D.new()
 	var s := SphereMesh.new()
-	s.radius = 0.3
-	s.height = 0.6
+	s.radius = 0.32
+	s.height = 0.64
 	m.mesh = s
-	m.material_override = FX.glow_mat(col.lightened(0.2), 5.0)
-	board.add_child(m)
+	m.material_override = FX.glow_mat(col.lightened(0.3), 6.0)
+	arena.add_child(m)
 	m.global_position = from
 	var light := OmniLight3D.new()
 	light.light_color = col
-	light.light_energy = 3.0
-	light.omni_range = 4.0
+	light.light_energy = 4.0
+	light.omni_range = 5.0
 	m.add_child(light)
 	var trail := CPUParticles3D.new()
-	trail.amount = 40
-	trail.lifetime = 0.3
-	trail.gravity = Vector3.ZERO
-	trail.initial_velocity_max = 0.5
+	trail.amount = 60
+	trail.lifetime = 0.4
+	trail.gravity = Vector3(0, 1, 0)
+	trail.initial_velocity_max = 0.6
 	trail.spread = 180
-	trail.mesh = FX.particle_mesh(col, 0.15, 3.0)
+	trail.mesh = FX.sprite_mesh(0.6, 2.5)
 	trail.scale_amount_curve = FX.shrink_curve()
+	trail.color_ramp = FX.ramp([Color(1, 0.9, 0.5), col, Color(0.3, 0.05, 0.02, 0.0)])
 	m.add_child(trail)
 	trail.emitting = true
 	var tw := m.create_tween()
-	tw.tween_property(m, "global_position", to, 0.45).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
+	tw.tween_property(m, "global_position", to, dur).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
 	await tw.finished
-	FX.burst(board, to, col, 45, 6.0, 0.14)
+	FX.burst(arena, to, col, 50, 7.0, 0.15)
+	FX.shockwave(arena, Vector3(to.x, 0.1, to.z), col, 2.5)
 	m.queue_free()
 
 
@@ -757,7 +573,7 @@ func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_RIGHT:
 		if mode != "idle":
 			_cancel_modes()
-			show_message("Cancelled.")
+			hud.show_message("Cancelled.")
 	elif event.is_action_pressed("ui_accept") and _player_can_act():
 		end_turn()
 
@@ -767,6 +583,17 @@ func _on_end_turn_pressed() -> void:
 		end_turn()
 
 
+func _on_slot_hovered(side: int, i: int, on: bool) -> void:
+	hovered_slot = Vector2i(side, i) if on else Vector2i(-1, -1)
+	if not busy:
+		refresh_all()
+
+
+func _your_turn_msg() -> void:
+	if not game_over:
+		hud.show_message("Your turn — play cards, then attack with your dragons.")
+
+
 func _on_hand_card_pressed(idx: int) -> void:
 	if not _player_can_act():
 		return
@@ -774,41 +601,40 @@ func _on_hand_card_pressed(idx: int) -> void:
 	if idx >= me.hand.size():
 		return
 	var c: Dictionary = me.hand[idx]
+	if mode == "spell_target" and pending_spell == idx:
+		_cancel_modes()
+		return
 	_cancel_modes()
 	if c.cost > me.embers:
-		show_message("Not enough Embers for %s (needs %d)." % [c.name, c.cost])
+		hud.show_message("Not enough Embers for %s (needs %d)." % [c.name, c.cost])
 		return
 	if c.type == "dragon":
 		var slot: int = me.field.find(null)
 		if slot == -1:
-			show_message("Your field is full.")
+			hud.show_message("Your field is full.")
 			return
 		await summon(0, idx, slot)
-		show_message("Your turn — play cards, then attack with your dragons.")
+		_your_turn_msg()
 		return
 	match c.target:
 		"enemy":
 			if not _has_units(1):
-				show_message("There are no enemy dragons to target.")
+				hud.show_message("There are no enemy dragons to target.")
 				return
 			mode = "spell_target"
 			pending_spell = idx
-			show_message("Choose an enemy dragon for %s (right-click to cancel)." % c.name)
+			hud.show_message("Choose an enemy dragon for %s (right-click to cancel)." % c.name)
 		"ally":
 			if not _has_units(0):
-				show_message("You have no dragons to target.")
+				hud.show_message("You have no dragons to target.")
 				return
 			mode = "spell_target"
 			pending_spell = idx
-			show_message("Choose one of your dragons for %s (right-click to cancel)." % c.name)
+			hud.show_message("Choose one of your dragons for %s (right-click to cancel)." % c.name)
 		_:
 			await cast_spell(0, idx)
+			_your_turn_msg()
 	refresh_all()
-
-
-func _on_slot_input(_cam: Node, event: InputEvent, _pos: Vector3, _normal: Vector3, _shape: int, side: int, idx: int) -> void:
-	if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
-		_on_slot_clicked(side, idx)
 
 
 func _on_slot_clicked(side: int, idx: int) -> void:
@@ -819,41 +645,36 @@ func _on_slot_clicked(side: int, idx: int) -> void:
 		var c: Dictionary = players[0].hand[pending_spell]
 		var want := 1 if c.target == "enemy" else 0
 		if side == want and u:
-			var hi := pending_spell
-			await cast_spell(0, hi, idx)
-			show_message("Your turn — play cards, then attack with your dragons.")
+			await cast_spell(0, pending_spell, idx)
+			_your_turn_msg()
 		return
 	if side == 0:
 		if u == null:
 			return
 		if u.exhausted:
-			show_message("%s can't attack right now." % u.card.name)
+			hud.show_message("%s is resting and can't attack yet." % u.card.name)
 			return
 		mode = "attack_select"
 		selected_slot = idx
 		refresh_all()
 		if _has_units(1):
-			show_message("Choose an enemy dragon for %s to attack." % u.card.name)
+			hud.show_message("Choose an enemy dragon for %s to attack." % u.card.name)
 		else:
-			show_message("The rival is defenseless — click their crystal to strike!")
+			hud.show_message("The rival is defenseless — click their crystal to strike!")
 		return
 	if mode == "attack_select" and u:
 		await attack(0, selected_slot, idx)
-		if not game_over:
-			show_message("Your turn — play cards, then attack with your dragons.")
+		_your_turn_msg()
 
 
-func _on_crystal_input(_cam: Node, event: InputEvent, _pos: Vector3, _normal: Vector3, _shape: int) -> void:
-	if not (event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT):
-		return
+func _on_crystal_clicked() -> void:
 	if not _player_can_act() or mode != "attack_select":
 		return
 	if _has_units(1):
-		show_message("You must defeat the rival's dragons before striking them directly.")
+		hud.show_message("You must defeat the rival's dragons before striking them directly.")
 		return
 	await attack(0, selected_slot, -1)
-	if not game_over:
-		show_message("Your turn — play cards, then attack with your dragons.")
+	_your_turn_msg()
 
 
 func _has_units(p: int) -> bool:
@@ -866,7 +687,7 @@ func _has_units(p: int) -> bool:
 # ================================================================== AI
 
 func run_ai(p: int) -> void:
-	await wait(0.8)
+	await wait(1.0)
 	var me: Dictionary = players[p]
 	# Play phase: keep playing the most expensive useful card we can afford.
 	var acted := true
@@ -925,9 +746,9 @@ func _ai_can_use(p: int, c: Dictionary) -> bool:
 
 
 func _ai_spell_target(p: int, c: Dictionary) -> int:
-	var side := 1 - p if c.target == "enemy" else p
 	if c.target == "none":
 		return -1
+	var side := 1 - p if c.target == "enemy" else p
 	var best := -1
 	var best_score := -INF
 	for i in 4:

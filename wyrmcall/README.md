@@ -1,12 +1,26 @@
 # Wyrmcall 🐉
 
 A turn-based dragon card battler where your cards don't just sit on the table:
-summoned dragons **appear on a 3D arena and actually fight**, lunging and
-breathing elemental fire at each other.
+summoned dragons **erupt from summoning circles on a 3D arena and actually
+fight**: the camera cuts to the clash, they take off, lunge and breathe
+elemental fire, frost, lightning or void at each other in slow motion.
 
 Built with **Godot 4.5** (free, open source).
 
-![Wyrmcall screenshot](docs/screenshot.png)
+![Wyrmcall board](docs/screenshot.png)
+![Battle cinematic](docs/battle.png)
+![Card portraits](docs/cards.png)
+
+### What's on screen
+- **8 sculpted dragons**, each a different body type (wyvern, serpent, horned
+  brute, crowned matriarch), with procedural scales, translucent veined wings,
+  horns, claws, an opening jaw, a swaying tail and glowing lava/energy veins.
+- **Battle cinematics:** letterbox, the camera swoops to the fight, slow motion
+  on impact, shockwaves, screen flash and shake. Big summons get a close-up.
+- **A floating volcanic arena:** stone tiles with pulsing lava cracks over a
+  lava sea, animated rune circles, braziers, embers and volumetric fog.
+- **Proper cards:** live-rendered dragon portraits, cost gems, ATK/HP
+  badges, a fanned hand, hover-to-enlarge.
 
 ## How to run
 
@@ -53,30 +67,40 @@ Spells: **Fireball** (3 damage), **Dragon's Roar** (+2 ATK), **Healing Ember**
 ## Project layout
 
 ```
-scenes/main.tscn      entry scene
-scripts/game.gd       arena, rules, UI, input, rival AI
-scripts/dragon.gd     3D dragon: placeholder model + summon/attack/hit/death animations
-scripts/cards.gd      every card definition and the deck list  ← tweak balance here
-scripts/fx.gd         particles, glow, floating damage numbers
-assets/models/        drop real dragon models here
+scenes/main.tscn            entry scene
+scripts/game.gd             rules, turn flow, input, battle cinematics, rival AI
+scripts/arena.gd            the 3D arena, lighting, rune circles, crystal
+scripts/hud.gd              panels, hand, banners, letterbox, end screen
+scripts/card_view.gd        a single card widget
+scripts/dragon.gd           dragon animation: wings, neck, jaw, attack/hit/death
+scripts/dragon_builder.gd   sculpts dragon meshes from each card's "look"
+scripts/cards.gd            every card and its look  ← tweak balance & designs here
+scripts/fx.gd               fire, bursts, shockwaves, lightning, ash
+shaders/                    scales, wings, horns, lava floor, lava sea, runes
+tools/gallery.tscn          dev viewer showing all dragons side by side
+assets/models/              optional: drop real dragon models here
 ```
 
 ### Swapping in real 3D dragons
 
-The dragons are currently built from simple shapes. To use a real model, put a
-`.glb` file in `assets/models/` named after the card id, e.g.
+The dragons are sculpted in code. To use an artist-made or AI-generated model
+instead, put a `.glb` file in `assets/models/` named after the card id, e.g.
 `assets/models/frost_drake.glb`; the game picks it up automatically.
 
 ### Dev: watch the AI play itself
 
 ```
-godot --path . -- --autoplay
+godot --path . -- --autoplay          # AI vs AI with full cinematics
+godot --path . -- --autoplay --fast   # skip cinematics
+godot --path . res://tools/gallery.tscn
 ```
 
 ## Roadmap
 
-- [ ] Real animated dragon models (Meshy-generated)
-- [ ] Element advantages (Fire > Earth > Storm > Ice > Fire)
-- [ ] Trap cards and dragon abilities
-- [ ] Cinematic camera during attacks, sound and music
+- [x] Sculpted dragons with scales, wings and animation
+- [x] Battle cinematics, slow-mo, shockwaves
+- [x] Volcanic arena, rune circles, card portraits
+- [ ] Sound effects and music
+- [ ] Unique dragon abilities, element advantages, trap cards
+- [ ] Artist/AI-made dragon models (Meshy)
 - [ ] Deck builder and main menu

@@ -2,203 +2,187 @@ class_name DragonVisual
 extends Node3D
 ## The 3D dragon that appears on the field when a dragon card is summoned.
 ##
-## If res://assets/models/<card_id>.glb exists it is used; otherwise a
-## placeholder dragon is built from simple shapes. The dragon faces -Z.
+## The body is sculpted by DragonBuilder from the card's "look". If
+## res://assets/models/<card_id>.glb exists it is used instead.
+## The dragon faces -Z.
+
+const MODEL_SCALE := 0.9
+const SKIN_SHADER := preload("res://shaders/dragon_skin.gdshader")
+const HORN_SHADER := preload("res://shaders/horn.gdshader")
+const WING_SHADER := preload("res://shaders/wing.gdshader")
+
+## Hide name/stat labels during cinematics.
+static var labels_hidden := false
 
 var card: Dictionary
+var look: Dictionary
 var base_scale := 1.0
 var color := Color.WHITE
+var accent := Color.WHITE
 
 var model_root: Node3D
-var head: Node3D
+var neck_pivot: Node3D
+var jaw_pivot: Node3D
 var wing_l: Node3D
 var wing_r: Node3D
-var parts: Array[MeshInstance3D] = []
+var data: Dictionary
+var shader_mats: Array[ShaderMaterial] = []
 var stats_label: Label3D
 var name_label: Label3D
 var select_ring: MeshInstance3D
 var ready_ring: MeshInstance3D
 
+## 0 = wings folded, 1 = fully spread and flapping
+var wing_spread := 0.0
+var neck_pose := 0.0
+var jaw_open := 0.0
+var hover := 0.0
+
 var _t := 0.0
 var _phase := 0.0
-var _hit_mat: StandardMaterial3D
+var _flap := 0.0
 var _dying := false
+var _glb := false
 
 
-func setup(c: Dictionary) -> void:
+func setup(c: Dictionary, portrait := false) -> void:
 	card = c
+	look = c.get("look", {})
 	base_scale = c.get("size", 1.0)
 	color = CardDB.ELEMENT_COLORS[c["element"]]
+	accent = look.get("accent", color)
 	_phase = randf() * TAU
+	_flap = _phase
 
 	model_root = Node3D.new()
 	add_child(model_root)
-
 	var model_path := "res://assets/models/%s.glb" % c["id"]
 	if ResourceLoader.exists(model_path):
 		var scene: PackedScene = load(model_path)
 		model_root.add_child(scene.instantiate())
-		_collect_meshes(model_root)
+		_glb = true
+		model_root.scale = Vector3.ONE * base_scale
 	else:
-		_build_placeholder()
-	model_root.scale = Vector3.ONE * base_scale
-
-	_hit_mat = StandardMaterial3D.new()
-	_hit_mat.albedo_color = Color(1, 0.15, 0.1, 0.65)
-	_hit_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	_hit_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-
-	_build_overlay()
+		_build_sculpted()
+		model_root.scale = Vector3.ONE * base_scale * MODEL_SCALE
+	if not portrait:
+		_build_overlay()
 
 
 # ---------------------------------------------------------------- building
 
-func _part(mesh: Mesh, mat: Material, pos: Vector3, rot_deg := Vector3.ZERO, scl := Vector3.ONE, parent: Node3D = null) -> MeshInstance3D:
+func _skin_mat(sway: float) -> ShaderMaterial:
+	var m := ShaderMaterial.new()
+	m.shader = SKIN_SHADER
+	m.set_shader_parameter("base_color", look.get("base", color))
+	m.set_shader_parameter("back_color", look.get("back", color.darkened(0.5)))
+	m.set_shader_parameter("belly_color", look.get("belly", color.lightened(0.5)))
+	m.set_shader_parameter("accent_color", accent)
+	m.set_shader_parameter("glow_veins", look.get("veins", 0.0))
+	m.set_shader_parameter("sway", sway)
+	m.set_shader_parameter("time_offset", _phase)
+	shader_mats.append(m)
+	return m
+
+
+func _horn_mat(sway: float, glow := 0.0) -> ShaderMaterial:
+	var m := ShaderMaterial.new()
+	m.shader = HORN_SHADER
+	var hc: Color = look.get("horn", Color(0.9, 0.85, 0.75))
+	m.set_shader_parameter("root_color", hc.darkened(0.55))
+	m.set_shader_parameter("tip_color", hc)
+	m.set_shader_parameter("glow_color", accent)
+	m.set_shader_parameter("glow", glow)
+	m.set_shader_parameter("sway", sway)
+	m.set_shader_parameter("time_offset", _phase)
+	shader_mats.append(m)
+	return m
+
+
+func _mesh(mesh: Mesh, mat: Material, parent: Node3D, pos := Vector3.ZERO) -> MeshInstance3D:
 	var mi := MeshInstance3D.new()
 	mi.mesh = mesh
 	mi.material_override = mat
 	mi.position = pos
-	mi.rotation_degrees = rot_deg
-	mi.scale = scl
-	(parent if parent != null else model_root).add_child(mi)
-	parts.append(mi)
+	parent.add_child(mi)
 	return mi
 
 
-func _collect_meshes(n: Node) -> void:
-	for child in n.get_children():
-		if child is MeshInstance3D:
-			parts.append(child)
-		_collect_meshes(child)
+func _build_sculpted() -> void:
+	data = DragonBuilder.build(card)
+	var crystal: bool = look.get("crystal", false)
+	var serpent: bool = look.get("arch", "dragon") == "serpent"
+	_mesh(data.body, _skin_mat(1.3 if serpent else 1.0), model_root)
+	_mesh(data.spikes, _horn_mat(1.3 if serpent else 1.0, 1.2 if crystal else 0.0), model_root)
 
+	neck_pivot = Node3D.new()
+	neck_pivot.position = data.neck_base
+	model_root.add_child(neck_pivot)
+	_mesh(data.neck, _skin_mat(0.0), neck_pivot)
+	_mesh(data.head_spikes, _horn_mat(0.0, 1.2 if crystal else 0.0), neck_pivot)
+	var eye_mat := FX.glow_mat(accent.lightened(0.4), 8.0)
+	var eye := SphereMesh.new()
+	eye.radius = 0.05
+	eye.height = 0.08
+	for e in data.eyes:
+		_mesh(eye, eye_mat, neck_pivot, e - data.neck_base)
 
-func _sphere(r: float) -> SphereMesh:
-	var s := SphereMesh.new()
-	s.radius = r
-	s.height = r * 2.0
-	return s
+	jaw_pivot = Node3D.new()
+	jaw_pivot.position = data.jaw_pivot - data.neck_base
+	neck_pivot.add_child(jaw_pivot)
+	_mesh(data.jaw, _skin_mat(0.0), jaw_pivot)
+	var tooth_mat := _horn_mat(0.0)
+	tooth_mat.set_shader_parameter("root_color", Color(0.8, 0.75, 0.65))
+	tooth_mat.set_shader_parameter("tip_color", Color(1, 1, 0.95))
+	_mesh(data.teeth, tooth_mat, neck_pivot)
+	# glowing throat, visible when the jaw opens
+	var throat := SphereMesh.new()
+	throat.radius = 0.09
+	throat.height = 0.14
+	_mesh(throat, FX.glow_mat(accent, 6.0), neck_pivot, data.mouth - data.neck_base + Vector3(0, 0.02, 0.25))
 
-
-func _cone(r: float, h: float) -> CylinderMesh:
-	var c := CylinderMesh.new()
-	c.top_radius = 0.0
-	c.bottom_radius = r
-	c.height = h
-	c.radial_segments = 8
-	return c
-
-
-func _build_placeholder() -> void:
-	var body_mat := StandardMaterial3D.new()
-	body_mat.albedo_color = color.darkened(0.25)
-	body_mat.roughness = 0.45
-	body_mat.metallic = 0.25
-	body_mat.rim_enabled = true
-	body_mat.rim = 0.4
-
-	var belly_mat := StandardMaterial3D.new()
-	belly_mat.albedo_color = color.lerp(Color(1, 0.95, 0.8), 0.5)
-	belly_mat.roughness = 0.7
-
-	var wing_mat := StandardMaterial3D.new()
-	wing_mat.albedo_color = color.darkened(0.5)
-	wing_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
-	wing_mat.roughness = 0.8
-
-	var horn_mat := StandardMaterial3D.new()
-	horn_mat.albedo_color = Color(0.92, 0.88, 0.78)
-	horn_mat.roughness = 0.3
-
-	var eye_mat := FX.glow_mat(color.lightened(0.5), 6.0)
-
-	# Body and belly
-	var body := CapsuleMesh.new()
-	body.radius = 0.42
-	body.height = 1.7
-	_part(body, body_mat, Vector3(0, 1.0, 0), Vector3(90, 0, 0))
-	_part(_sphere(0.36), belly_mat, Vector3(0, 0.82, -0.1), Vector3.ZERO, Vector3(1.0, 0.7, 1.8))
-
-	# Neck
-	var neck := CylinderMesh.new()
-	neck.top_radius = 0.16
-	neck.bottom_radius = 0.26
-	neck.height = 0.95
-	_part(neck, body_mat, Vector3(0, 1.45, -0.78), Vector3(-42, 0, 0))
-
-	# Head (separate pivot so it can rear back)
-	head = Node3D.new()
-	head.position = Vector3(0, 1.85, -1.12)
-	model_root.add_child(head)
-	_part(_sphere(0.3), body_mat, Vector3.ZERO, Vector3.ZERO, Vector3(1.0, 0.85, 1.15), head)
-	var snout := BoxMesh.new()
-	snout.size = Vector3(0.3, 0.22, 0.5)
-	_part(snout, body_mat, Vector3(0, -0.06, -0.36), Vector3.ZERO, Vector3.ONE, head)
-	var jaw := BoxMesh.new()
-	jaw.size = Vector3(0.26, 0.08, 0.42)
-	_part(jaw, belly_mat, Vector3(0, -0.2, -0.3), Vector3(8, 0, 0), Vector3.ONE, head)
-	for sx in [-1.0, 1.0]:
-		_part(_sphere(0.06), eye_mat, Vector3(0.15 * sx, 0.08, -0.2), Vector3.ZERO, Vector3.ONE, head)
-		_part(_cone(0.06, 0.45), horn_mat, Vector3(0.15 * sx, 0.28, 0.12), Vector3(35, 0, -12 * sx), Vector3.ONE, head)
-
-	# Legs
-	var leg := CylinderMesh.new()
-	leg.top_radius = 0.12
-	leg.bottom_radius = 0.09
-	leg.height = 0.75
-	for sx in [-1.0, 1.0]:
-		for sz in [-1.0, 1.0]:
-			_part(leg, body_mat, Vector3(0.3 * sx, 0.38, 0.45 * sz))
-			_part(_sphere(0.11), horn_mat, Vector3(0.3 * sx, 0.04, 0.45 * sz - 0.06), Vector3.ZERO, Vector3(1, 0.5, 1.4))
-
-	# Tail: shrinking spheres curving down, finished with a spike
-	var segs := 6
-	for i in segs:
-		var f := float(i) / segs
-		var r := lerpf(0.3, 0.08, f)
-		_part(_sphere(r), body_mat, Vector3(sin(f * 2.0) * 0.15, lerpf(0.95, 0.45, f), 0.9 + f * 1.4))
-	_part(_cone(0.1, 0.35), horn_mat, Vector3(sin(2.0) * 0.15, 0.42, 2.45), Vector3(90, 0, 0))
-
-	# Back spikes
-	for i in 5:
-		_part(_cone(0.07, 0.28), horn_mat, Vector3(0, 1.45 - i * 0.04, -0.45 + i * 0.3), Vector3(25, 0, 0))
-
-	# Wings on pivots so they can flap
-	wing_l = Node3D.new()
-	wing_l.position = Vector3(-0.3, 1.35, -0.15)
-	model_root.add_child(wing_l)
-	wing_r = Node3D.new()
-	wing_r.position = Vector3(0.3, 1.35, -0.15)
-	model_root.add_child(wing_r)
-	var membrane := PrismMesh.new()
-	membrane.size = Vector3(1.0, 1.15, 0.03)
-	var bone := CylinderMesh.new()
-	bone.top_radius = 0.03
-	bone.bottom_radius = 0.06
-	bone.height = 1.2
-	for pair in [[wing_l, -1.0], [wing_r, 1.0]]:
-		var w: Node3D = pair[0]
-		var sx: float = pair[1]
-		# Membrane lies flat, pointing outward, swept back.
-		_part(membrane, wing_mat, Vector3(0.55 * sx, 0, 0.25), Vector3(-90, -90 * sx, 0), Vector3.ONE, w)
-		_part(bone, horn_mat, Vector3(0.55 * sx, 0.02, -0.05), Vector3(0, 0, 90), Vector3.ONE, w)
+	if data.membrane != null:
+		var bulk: float = look.get("bulk", 1.0)
+		var wm := ShaderMaterial.new()
+		wm.shader = WING_SHADER
+		var base: Color = look.get("base", color)
+		wm.set_shader_parameter("membrane_color", base.lerp(accent, 0.25).darkened(0.25))
+		wm.set_shader_parameter("vein_color", look.get("back", base.darkened(0.5)))
+		wm.set_shader_parameter("accent_color", accent)
+		wm.set_shader_parameter("glow", look.get("veins", 0.0) * 0.8)
+		wm.set_shader_parameter("wrist", data.wrist)
+		shader_mats.append(wm)
+		var bone_mat := _skin_mat(0.0)
+		var wr: Vector3 = data.wing_root
+		for sx in [-1.0, 1.0]:
+			var pivot := Node3D.new()
+			pivot.position = wr + Vector3(0.28 * bulk * sx, 0, 0)
+			if sx < 0:
+				pivot.scale = Vector3(-1, 1, 1)
+				wing_l = pivot
+			else:
+				wing_r = pivot
+			model_root.add_child(pivot)
+			_mesh(data.wing_bones, bone_mat, pivot)
+			_mesh(data.membrane, wm, pivot)
 
 
 func _build_overlay() -> void:
-	var top := 2.7 * base_scale + 0.35
+	var top := 2.55 * base_scale + 0.45
 	name_label = Label3D.new()
 	name_label.text = card["name"]
-	name_label.font_size = 48
-	name_label.outline_size = 12
+	name_label.font_size = 44
+	name_label.outline_size = 14
 	name_label.pixel_size = 0.0055
 	name_label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
 	name_label.no_depth_test = true
-	name_label.modulate = color.lightened(0.35)
-	name_label.position = Vector3(0, top + 0.45, 0)
+	name_label.modulate = color.lightened(0.45)
+	name_label.position = Vector3(0, top + 0.42, 0)
 	add_child(name_label)
 
 	stats_label = Label3D.new()
-	stats_label.font_size = 64
-	stats_label.outline_size = 16
+	stats_label.font_size = 60
+	stats_label.outline_size = 18
 	stats_label.pixel_size = 0.0055
 	stats_label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
 	stats_label.no_depth_test = true
@@ -206,22 +190,22 @@ func _build_overlay() -> void:
 	add_child(stats_label)
 
 	var torus := TorusMesh.new()
-	torus.inner_radius = 1.05
-	torus.outer_radius = 1.2
+	torus.inner_radius = 1.32
+	torus.outer_radius = 1.45
 	select_ring = MeshInstance3D.new()
 	select_ring.mesh = torus
-	select_ring.material_override = FX.glow_mat(Color(1, 0.85, 0.2), 4.0)
-	select_ring.position.y = 0.05
+	select_ring.material_override = FX.glow_mat(Color(1, 0.85, 0.2), 5.0)
+	select_ring.position.y = 0.06
 	select_ring.visible = false
 	add_child(select_ring)
 
 	var torus2 := TorusMesh.new()
-	torus2.inner_radius = 0.95
-	torus2.outer_radius = 1.02
+	torus2.inner_radius = 1.2
+	torus2.outer_radius = 1.26
 	ready_ring = MeshInstance3D.new()
 	ready_ring.mesh = torus2
-	ready_ring.material_override = FX.glow_mat(Color(0.3, 1.0, 0.5), 2.5)
-	ready_ring.position.y = 0.04
+	ready_ring.material_override = FX.glow_mat(Color(0.3, 1.0, 0.5), 3.0)
+	ready_ring.position.y = 0.05
 	ready_ring.visible = false
 	add_child(ready_ring)
 
@@ -229,6 +213,8 @@ func _build_overlay() -> void:
 # ---------------------------------------------------------------- state
 
 func set_stats(atk: int, hp: int, max_hp: int) -> void:
+	if stats_label == null:
+		return
 	stats_label.text = "ATK %d   HP %d" % [atk, hp]
 	if hp < max_hp:
 		stats_label.modulate = Color(1, 0.55, 0.45)
@@ -248,139 +234,169 @@ func set_ready(on: bool) -> void:
 		ready_ring.visible = on
 
 
-func head_world_pos() -> Vector3:
-	if head:
-		return head.global_position + (-global_transform.basis.z) * 0.4 * base_scale
+func mouth_world_pos() -> Vector3:
+	if neck_pivot:
+		return neck_pivot.to_global(data.mouth - data.neck_base)
 	return global_position + Vector3(0, 1.8 * base_scale, 0) - global_transform.basis.z * 1.2 * base_scale
 
 
+func _set_flash(v: float) -> void:
+	for m in shader_mats:
+		m.set_shader_parameter("hit_flash", v)
+
+
 func _process(delta: float) -> void:
-	if _dying or model_root == null:
+	if model_root == null or _glb:
 		return
 	_t += delta
-	var flap := sin(_t * 3.2 + _phase)
-	if wing_l:
-		wing_l.rotation.z = -(0.15 + flap * 0.45)
-		wing_r.rotation.z = 0.15 + flap * 0.45
-	if head:
-		head.rotation.x = sin(_t * 1.3 + _phase) * 0.08
-	model_root.position.y = (sin(_t * 3.2 + _phase - 0.6) * 0.5 + 0.5) * 0.12
+	var s := wing_spread
+	_flap += delta * lerpf(1.4, 7.5, s)
+	var flap := sin(_flap)
+	if wing_r:
+		var sweep := lerpf(1.3, 0.1, s)
+		var lift := lerpf(0.45 + flap * 0.04, 0.2 + flap * 0.8, s)
+		var roll := lerpf(0.5, 0.0, s)
+		var fold := lerpf(0.45, 1.0, s)
+		wing_r.rotation = Vector3(roll, -sweep, lift)
+		wing_l.rotation = Vector3(roll, sweep, -lift)
+		wing_r.scale = Vector3(fold, 1.0, lerpf(0.6, 1.0, s))
+		wing_l.scale = Vector3(-fold, 1.0, lerpf(0.6, 1.0, s))
+	if not _dying:
+		model_root.position.y = hover + sin(_t * 1.8 + _phase) * 0.03 + s * (0.25 + sin(_flap - 0.9) * 0.12)
+	if neck_pivot:
+		neck_pivot.rotation.x = neck_pose + sin(_t * 1.1 + _phase) * 0.05
+		neck_pivot.rotation.y = sin(_t * 0.7 + _phase) * 0.1
+		jaw_pivot.rotation.x = -jaw_open * 0.55
 	if select_ring and select_ring.visible:
 		select_ring.rotation.y += delta * 2.0
+	if stats_label and not _dying:
+		stats_label.visible = not labels_hidden
+		name_label.visible = not labels_hidden
 
 
 # ---------------------------------------------------------------- animations
+
+func _tw() -> Tween:
+	return create_tween().set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_IN_OUT)
+
 
 func play_summon() -> void:
 	var target_pos := position
 	FX.light_pillar(get_parent(), global_position, color)
 	FX.burst(get_parent(), global_position + Vector3(0, 0.3, 0), color, 70, 7.0, 0.13)
-	model_root.scale = Vector3.ONE * 0.01
-	position = target_pos + Vector3(0, -1.2, 0)
+	FX.shockwave(get_parent(), global_position + Vector3(0, 0.1, 0), color, 3.5)
+	var full := model_root.scale
+	model_root.scale = full * 0.01
+	position = target_pos + Vector3(0, -1.5, 0)
+	wing_spread = 1.0
 	var tw := create_tween().set_parallel(true)
-	tw.tween_property(self, "position", target_pos, 0.7).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
-	tw.tween_property(model_root, "scale", Vector3.ONE * base_scale, 0.7).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+	tw.tween_property(self, "position", target_pos + Vector3(0, 0.6, 0), 0.6).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+	tw.tween_property(model_root, "scale", full, 0.6).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
 	await tw.finished
 	await roar()
+	var land := _tw().set_parallel(true)
+	land.tween_property(self, "position", target_pos, 0.45)
+	land.tween_property(self, "wing_spread", 0.0, 0.8)
+	await land.finished
 
 
-## Rear the head back and spread wings wide.
+## Rear up, open the jaw, spread the wings.
 func roar() -> void:
-	if head == null:
-		return
-	var tw := create_tween()
-	tw.tween_property(head, "rotation:x", 0.6, 0.15)
-	tw.tween_property(head, "rotation:x", -0.2, 0.2)
-	tw.tween_property(head, "rotation:x", 0.0, 0.2)
+	var tw := _tw()
+	tw.set_parallel(true)
+	tw.tween_property(self, "neck_pose", 0.55, 0.25)
+	tw.tween_property(self, "jaw_open", 1.0, 0.25)
+	tw.tween_property(self, "wing_spread", maxf(wing_spread, 0.8), 0.25)
+	tw.chain().tween_interval(0.35)
+	tw.chain().set_parallel(true)
+	tw.tween_property(self, "neck_pose", 0.0, 0.3)
+	tw.tween_property(self, "jaw_open", 0.0, 0.3)
 	await tw.finished
 
 
-## Lunge at the target and breathe element fire. Returns at the moment of impact;
+## Take off, lunge and breathe at the target. Returns at the moment of impact;
 ## the dragon then flies back to its slot on its own.
 func play_attack(target_pos: Vector3) -> void:
 	var start := global_position
 	var dir := target_pos - start
 	dir.y = 0
-	var lunge := start + dir * 0.45 + Vector3(0, 0.8, 0)
-	var tw := create_tween()
-	tw.tween_property(self, "global_position", start - dir.normalized() * 0.5 + Vector3(0, 0.4, 0), 0.2).set_ease(Tween.EASE_OUT).set_trans(Tween.TRANS_QUAD)
-	tw.tween_property(self, "global_position", lunge, 0.22).set_ease(Tween.EASE_IN).set_trans(Tween.TRANS_QUAD)
+	var lunge := start + dir * 0.4 + Vector3(0, 1.0, 0)
+	var tw := _tw().set_parallel(true)
+	tw.tween_property(self, "wing_spread", 1.0, 0.3)
+	tw.tween_property(self, "global_position", start - dir.normalized() * 0.4 + Vector3(0, 1.2, 0), 0.35)
+	tw.tween_property(self, "neck_pose", 0.45, 0.35)
+	tw.tween_property(self, "jaw_open", 0.6, 0.35)
 	await tw.finished
+	var lt := _tw().set_parallel(true)
+	lt.tween_property(self, "global_position", lunge, 0.25).set_ease(Tween.EASE_IN)
+	lt.tween_property(self, "neck_pose", -0.3, 0.2)
+	lt.tween_property(self, "jaw_open", 1.0, 0.2)
+	await lt.finished
 	breathe(target_pos + Vector3(0, 1.0, 0))
-	await get_tree().create_timer(0.3).timeout
-	var back := create_tween()
-	back.tween_interval(0.25)
-	back.tween_property(self, "global_position", start, 0.4).set_ease(Tween.EASE_OUT).set_trans(Tween.TRANS_QUAD)
+	await get_tree().create_timer(0.32).timeout
+	var back := _tw().set_parallel(true)
+	back.tween_interval(0.3)
+	back.chain().set_parallel(true)
+	back.tween_property(self, "global_position", start, 0.55)
+	back.tween_property(self, "wing_spread", 0.0, 0.9)
+	back.tween_property(self, "neck_pose", 0.0, 0.5)
+	back.tween_property(self, "jaw_open", 0.0, 0.4)
 
 
-## A stream of element-colored breath toward a point.
+## A stream of element breath toward a point.
 func breathe(target_pos: Vector3) -> void:
 	var parent := get_parent()
 	if parent == null:
 		return
-	var from := head_world_pos()
-	var p := CPUParticles3D.new()
-	parent.add_child(p)
-	p.global_position = from
-	if from.distance_to(target_pos) > 0.1:
-		p.look_at(target_pos, Vector3.UP)
-	p.direction = Vector3(0, 0, -1)
-	p.spread = 7.0
-	p.gravity = Vector3.ZERO
-	var dist := from.distance_to(target_pos)
-	p.lifetime = 0.45
-	p.initial_velocity_min = dist / 0.45 * 0.85
-	p.initial_velocity_max = dist / 0.45 * 1.05
-	p.amount = 90
-	p.scale_amount_min = 0.7
-	p.scale_amount_max = 1.6
-	p.scale_amount_curve = FX.shrink_curve()
-	p.mesh = FX.particle_mesh(color.lightened(0.2), 0.14, 4.0)
-	p.emitting = true
-	roar()
-	await get_tree().create_timer(0.35).timeout
-	if is_instance_valid(p):
-		p.emitting = false
-		get_tree().create_timer(0.8).timeout.connect(p.queue_free)
+	jaw_open = 1.0
+	var from := mouth_world_pos()
+	FX.breath(parent, from, target_pos, card["element"], accent)
+	if card["element"] == "storm":
+		for i in 3:
+			FX.lightning(parent, from, target_pos, accent)
+			await get_tree().create_timer(0.1).timeout
 
 
 func play_hit(amount: int) -> void:
 	if _dying:
 		return
-	FX.float_text(get_parent(), global_position + Vector3(0, 2.2 * base_scale, 0), "-%d" % amount, Color(1, 0.3, 0.25))
-	FX.burst(get_parent(), global_position + Vector3(0, 1.0 * base_scale, 0), Color(1, 0.5, 0.2), 25, 4.0, 0.08)
-	for mi in parts:
-		if is_instance_valid(mi):
-			mi.material_overlay = _hit_mat
+	FX.float_text(get_parent(), global_position + Vector3(0, 2.0 * base_scale + 0.3, 0), "-%d" % amount, Color(1, 0.3, 0.25))
+	FX.burst(get_parent(), global_position + Vector3(0, 1.0 * base_scale, 0), Color(1, 0.55, 0.2), 30, 5.0, 0.1)
+	_set_flash(1.0)
 	var tw := create_tween()
 	for i in 4:
-		tw.tween_property(model_root, "position:x", 0.15 if i % 2 == 0 else -0.15, 0.04)
+		tw.tween_property(model_root, "position:x", 0.18 if i % 2 == 0 else -0.18, 0.04)
 	tw.tween_property(model_root, "position:x", 0.0, 0.04)
+	tw.parallel().tween_method(_set_flash, 1.0, 0.0, 0.3)
 	await tw.finished
-	for mi in parts:
-		if is_instance_valid(mi):
-			mi.material_overlay = null
 
 
 func play_buff(amount: int) -> void:
-	FX.float_text(get_parent(), global_position + Vector3(0, 2.2 * base_scale, 0), "+%d ATK" % amount, Color(1, 0.85, 0.3))
-	FX.burst(get_parent(), global_position + Vector3(0, 0.5, 0), Color(1, 0.85, 0.3), 40, 4.0, 0.1)
+	FX.float_text(get_parent(), global_position + Vector3(0, 2.0 * base_scale + 0.3, 0), "+%d ATK" % amount, Color(1, 0.85, 0.3))
+	FX.burst(get_parent(), global_position + Vector3(0, 0.5, 0), Color(1, 0.85, 0.3), 50, 4.0, 0.1)
+	FX.shockwave(get_parent(), global_position + Vector3(0, 0.1, 0), Color(1, 0.85, 0.3), 2.5)
+	var full := model_root.scale
 	var tw := create_tween()
-	tw.tween_property(model_root, "scale", Vector3.ONE * base_scale * 1.25, 0.15)
-	tw.tween_property(model_root, "scale", Vector3.ONE * base_scale, 0.25)
+	tw.tween_property(model_root, "scale", full * 1.2, 0.15)
+	tw.tween_property(model_root, "scale", full, 0.3)
 	roar()
 
 
 func play_death() -> void:
 	_dying = true
-	stats_label.visible = false
-	name_label.visible = false
+	if stats_label:
+		stats_label.visible = false
+		name_label.visible = false
 	set_ready(false)
 	set_selected(false)
-	FX.burst(get_parent(), global_position + Vector3(0, 1.0, 0), color.darkened(0.3), 60, 6.0, 0.14)
+	FX.burst(get_parent(), global_position + Vector3(0, 1.0, 0), color.darkened(0.3), 70, 6.0, 0.14)
+	FX.ash(get_parent(), global_position + Vector3(0, 0.8, 0))
+	_set_flash(0.6)
 	var tw := create_tween().set_parallel(true)
-	tw.tween_property(model_root, "rotation:z", 1.4, 0.6).set_ease(Tween.EASE_IN)
-	tw.tween_property(model_root, "position:y", -1.0, 0.8).set_ease(Tween.EASE_IN)
-	tw.tween_property(model_root, "scale", Vector3.ONE * 0.01, 0.8).set_delay(0.2)
+	tw.tween_property(self, "wing_spread", 0.0, 0.3)
+	tw.tween_property(self, "neck_pose", -0.6, 0.6).set_ease(Tween.EASE_IN)
+	tw.tween_property(model_root, "rotation:z", 1.5, 0.7).set_ease(Tween.EASE_IN).set_trans(Tween.TRANS_QUAD)
+	tw.tween_property(model_root, "position:y", -1.5, 1.1).set_delay(0.4).set_ease(Tween.EASE_IN)
+	tw.tween_property(model_root, "scale", model_root.scale * 0.01, 0.6).set_delay(0.8)
 	await tw.finished
 	queue_free()

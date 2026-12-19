@@ -24,43 +24,51 @@ const KEYWORD_TEXT := {
 const CARDS := {
 	"ember_whelp": {
 		"name": "Ember Whelp", "type": "dragon", "element": "fire",
-		"cost": 1, "atk": 2, "hp": 2, "size": 0.65,
+		"cost": 1, "atk": 2, "hp": 2, "size": 0.72,
 		"text": "A hatchling with a hot temper.",
+		"look": {"arch": "dragon", "legs": 4, "wings": 0.7, "neck": 0.75, "bulk": 1.2, "horns": "nub", "spikes": 5, "veins": 0.5, "base": Color(0.85, 0.27, 0.08), "back": Color(0.45, 0.08, 0.03), "belly": Color(1.0, 0.75, 0.35), "accent": Color(1.0, 0.5, 0.1), "horn": Color(0.95, 0.85, 0.65)},
 	},
 	"frost_drake": {
 		"name": "Frost Drake", "type": "dragon", "element": "ice",
 		"cost": 2, "atk": 2, "hp": 4, "size": 0.8,
 		"text": "Its scales are cold enough to crack steel.",
+		"look": {"arch": "dragon", "legs": 4, "wings": 0.9, "neck": 1.0, "bulk": 0.95, "horns": "long", "spikes": 9, "veins": 0.0, "crystal": true, "base": Color(0.5, 0.75, 0.92), "back": Color(0.15, 0.32, 0.55), "belly": Color(0.9, 0.95, 1.0), "accent": Color(0.5, 0.9, 1.0), "horn": Color(0.75, 0.95, 1.0)},
 	},
 	"storm_wyvern": {
 		"name": "Storm Wyvern", "type": "dragon", "element": "storm",
 		"cost": 3, "atk": 3, "hp": 3, "size": 0.85, "keywords": ["swift"],
 		"text": "Strikes with the speed of lightning.",
+		"look": {"arch": "dragon", "legs": 2, "wings": 1.25, "neck": 1.1, "bulk": 0.85, "horns": "swept", "spikes": 6, "veins": 0.7, "base": Color(0.38, 0.33, 0.68), "back": Color(0.12, 0.1, 0.3), "belly": Color(0.85, 0.8, 1.0), "accent": Color(0.7, 0.6, 1.0), "horn": Color(0.9, 0.9, 1.0)},
 	},
 	"moss_wyrm": {
 		"name": "Moss Wyrm", "type": "dragon", "element": "earth",
 		"cost": 3, "atk": 2, "hp": 6, "size": 0.9,
 		"text": "Ancient, patient and very hard to kill.",
+		"look": {"arch": "dragon", "legs": 4, "wings": 0.0, "neck": 0.8, "bulk": 1.3, "horns": "ram", "spikes": 8, "veins": 0.25, "base": Color(0.3, 0.48, 0.18), "back": Color(0.12, 0.25, 0.08), "belly": Color(0.75, 0.68, 0.42), "accent": Color(0.5, 1.0, 0.3), "horn": Color(0.55, 0.45, 0.3)},
 	},
 	"void_serpent": {
 		"name": "Void Serpent", "type": "dragon", "element": "shadow",
 		"cost": 4, "atk": 5, "hp": 3, "size": 0.9,
 		"text": "Born where starlight goes to die.",
+		"look": {"arch": "serpent", "legs": 0, "wings": 0.6, "neck": 1.0, "bulk": 1.0, "horns": "swept", "spikes": 11, "veins": 0.9, "base": Color(0.25, 0.1, 0.36), "back": Color(0.06, 0.02, 0.1), "belly": Color(0.6, 0.4, 0.75), "accent": Color(0.85, 0.3, 1.0), "horn": Color(0.2, 0.15, 0.25)},
 	},
 	"magma_tyrant": {
 		"name": "Magma Tyrant", "type": "dragon", "element": "fire",
 		"cost": 5, "atk": 6, "hp": 5, "size": 1.05,
 		"text": "Volcanoes erupt when it wakes.",
+		"look": {"arch": "dragon", "legs": 4, "wings": 1.0, "neck": 0.9, "bulk": 1.35, "horns": "ram", "spikes": 9, "veins": 1.6, "base": Color(0.18, 0.07, 0.05), "back": Color(0.08, 0.03, 0.02), "belly": Color(0.5, 0.2, 0.08), "accent": Color(1.0, 0.4, 0.05), "horn": Color(0.15, 0.1, 0.08)},
 	},
 	"glacier_matriarch": {
 		"name": "Glacier Matriarch", "type": "dragon", "element": "ice",
 		"cost": 6, "atk": 5, "hp": 9, "size": 1.1,
 		"text": "Mother of a thousand frozen peaks.",
+		"look": {"arch": "dragon", "legs": 4, "wings": 1.1, "neck": 1.05, "bulk": 1.15, "horns": "crown", "spikes": 11, "veins": 0.3, "crystal": true, "base": Color(0.75, 0.87, 0.95), "back": Color(0.35, 0.55, 0.72), "belly": Color(1.0, 1.0, 1.0), "accent": Color(0.6, 0.95, 1.0), "horn": Color(0.8, 0.97, 1.0)},
 	},
 	"sky_sovereign": {
 		"name": "Sky Sovereign", "type": "dragon", "element": "storm",
 		"cost": 7, "atk": 7, "hp": 7, "size": 1.15, "keywords": ["swift"],
 		"text": "The storm itself bows to it.",
+		"look": {"arch": "dragon", "legs": 4, "wings": 1.4, "neck": 1.1, "bulk": 1.0, "horns": "long", "spikes": 9, "veins": 0.5, "base": Color(0.95, 0.78, 0.32), "back": Color(0.55, 0.35, 0.08), "belly": Color(1.0, 0.95, 0.8), "accent": Color(1.0, 0.9, 0.5), "horn": Color(1.0, 1.0, 0.9)},
 	},
 	"fireball": {
 		"name": "Fireball", "type": "spell", "element": "spell",
